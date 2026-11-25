@@ -1,0 +1,36 @@
+services:
+  analytics:
+    build: .
+    image: cicd-analytics-spark:local
+    container_name: analytics-spark
+    profiles: ["tools"]
+    user: root
+    mem_limit: 2g
+    working_dir: /opt/analytics
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      LAKEHOUSE_BUCKET: ${LAKEHOUSE_BUCKET:-cicd-lakehouse}
+      # Reuse the shared Lakehouse Spark modules (get_spark, config, Hudi helpers)
+      PYTHONPATH: /opt/analytics/src:/opt/lakehouse/src
+    volumes:
+      - ./src:/opt/analytics/src
+      - ./tools:/opt/analytics/tools
+      - ./submit.sh:/opt/analytics/submit.sh:ro
+      - ./run_all.sh:/opt/analytics/run_all.sh:ro
+      - ../lakehouse/src:/opt/lakehouse/src:ro
+      # Reuse the Lakehouse Ivy cache so the first analytics run does not re-download JARs.
+      # This volume is created by the lakehouse pipeline; see README if it is missing.
+      - ivy_cache:/tmp/ivy
+    entrypoint: ["bash", "/opt/analytics/submit.sh"]
+
+volumes:
+  ivy_cache:
+    external: true
+    name: lakehouse_lakehouse_ivy_cache
+
+networks:
+  default:
+    name: ${KAFKA_NETWORK:-ingestion_default}
+    external: true
