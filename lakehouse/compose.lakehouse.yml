@@ -1,6 +1,10 @@
 services:
   minio:
-    image: minio/minio:RELEASE.2024-01-16T16-07-38Z
+    # NOTE: upstream minio/minio and quay.io/minio/minio tags are no longer
+    # pullable (Docker Hub / Quay return access denied as of 2026). We use the
+    # community-maintained pgsty/minio mirror, which bundles both `minio` and `mc`
+    # and is API/S3 compatible with the pinned release used by the Bronze/Silver jobs.
+    image: pgsty/minio:latest
     container_name: lakehouse-minio
     hostname: minio
     # Create the cicd-lakehouse bucket folder in single-drive mode before starting MinIO
