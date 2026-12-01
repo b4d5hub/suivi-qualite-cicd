@@ -26,3 +26,6 @@ derby.log
 .hoodie/
 lakehouse/data/
 lakehouse/checkpoints/
+
+context/
+md/

@@ -1,0 +1,293 @@
+"""Gold layer: build stability, duration and flaky-job indicators.
+
+Reads the Silver Hudi tables and writes three Gold Hudi tables with Spark SQL:
+
+- gold_build_success_daily   : success rate per day and workflow
+- gold_build_workflow_summary: global success rate / duration per workflow
+- gold_build_duration_daily  : duration percentiles per day and workflow
+- gold_flaky_jobs            : instability score per GitHub Actions job
+
+Rules from the cahier des charges and Mohamed's handover notes:
+- A build is a success/failure only when `conclusion IN ('success','failure')`.
+  `cancelled`, `action_required` and `startup_failure` are excluded from rates.
+- `duration_s` is approximate (`updated_at - started_at`); outliers above
+  24h are capped/excluded and the median is reported as the headline value.
+- `silver_tests` rows are GitHub Actions jobs, not unit tests, so a job-name
+  classifier marks test-like jobs for the flaky dashboard.
+- A job is flaky when, on the same commit, it both failed and succeeded (a
+  retry without code change), with `flaky_score = flaky_failures / executions`,
+  and only if it has at least 20 executions and a score above 0.05.
+"""
+
+import sys
+
+from pyspark.sql import functions as F
+
+from gold_common import load_silver, write_gold
+from gold_config import (
+    DURATION_CAP_SECONDS,
+    FLAKY_MIN_EXECUTIONS,
+    FLAKY_SCORE_THRESHOLD,
+    TEST_JOB_NEGATIVE_REGEX,
+    TEST_JOB_POSITIVE_REGEX,
+)
+from spark_session import get_spark
+
+SUCCESS_DAILY_SQL = f"""
+SELECT
+    to_date(coalesce(started_at, created_at)) AS run_date,
+    workflow,
+    COUNT(*) AS total_runs,
+    SUM(CASE WHEN conclusion = 'success' THEN 1 ELSE 0 END) AS successes,
+    SUM(CASE WHEN conclusion = 'failure' THEN 1 ELSE 0 END) AS failures,
+    SUM(CASE WHEN conclusion IN ('success', 'failure') THEN 1 ELSE 0 END) AS total_completed,
+    SUM(CASE WHEN conclusion NOT IN ('success', 'failure') THEN 1 ELSE 0 END) AS excluded_runs,
+    ROUND(
+        SUM(CASE WHEN conclusion = 'success' THEN 1 ELSE 0 END) /
+        NULLIF(SUM(CASE WHEN conclusion IN ('success', 'failure') THEN 1 ELSE 0 END), 0),
+        4
+    ) AS success_rate
+FROM silver_builds
+GROUP BY to_date(coalesce(started_at, created_at)), workflow
+"""
+
+WORKFLOW_SUMMARY_SQL = f"""
+SELECT
+    workflow,
+    COUNT(*) AS total_runs,
+    SUM(CASE WHEN conclusion = 'success' THEN 1 ELSE 0 END) AS successes,
+    SUM(CASE WHEN conclusion = 'failure' THEN 1 ELSE 0 END) AS failures,
+    SUM(CASE WHEN conclusion NOT IN ('success', 'failure') THEN 1 ELSE 0 END) AS excluded_runs,
+    ROUND(
+        SUM(CASE WHEN conclusion = 'success' THEN 1 ELSE 0 END) /
+        NULLIF(SUM(CASE WHEN conclusion IN ('success', 'failure') THEN 1 ELSE 0 END), 0),
+        4
+    ) AS success_rate,
+    ROUND(
+        SUM(CASE WHEN conclusion = 'failure' THEN 1 ELSE 0 END) /
+        NULLIF(SUM(CASE WHEN conclusion IN ('success', 'failure') THEN 1 ELSE 0 END), 0),
+        4
+    ) AS failure_rate,
+    ROUND(percentile_approx(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END, 0.5), 1) AS median_duration_s,
+    ROUND(percentile_approx(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END, 0.9), 1) AS p90_duration_s,
+    ROUND(avg(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END), 1) AS avg_duration_s,
+    SUM(CASE WHEN duration_s > {DURATION_CAP_SECONDS} THEN 1 ELSE 0 END) AS duration_outlier_count,
+    MIN(coalesce(started_at, created_at)) AS first_run_at,
+    MAX(coalesce(started_at, created_at)) AS last_run_at
+FROM silver_builds
+GROUP BY workflow
+"""
+
+DURATION_DAILY_SQL = f"""
+SELECT
+    to_date(coalesce(started_at, created_at)) AS run_date,
+    workflow,
+    COUNT(CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+               THEN 1 END) AS sampled_runs,
+    ROUND(percentile_approx(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END, 0.5), 1) AS median_duration_s,
+    ROUND(percentile_approx(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END, 0.9), 1) AS p90_duration_s,
+    ROUND(percentile_approx(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END, 0.95), 1) AS p95_duration_s,
+    ROUND(avg(
+        CASE WHEN duration_s IS NOT NULL AND duration_s <= {DURATION_CAP_SECONDS}
+             THEN duration_s END), 1) AS avg_duration_s,
+    SUM(CASE WHEN duration_s > {DURATION_CAP_SECONDS} THEN 1 ELSE 0 END) AS duration_outlier_count
+FROM silver_builds
+GROUP BY to_date(coalesce(started_at, created_at)), workflow
+"""
+
+# Flaky detection at job_name level.
+#  - considered: only success/failure executions (skipped/cancelled excluded)
+#  - commit_flags: for each (job_name, head_sha) does it have success + failure?
+#  - flaky_failures: failures that happened on a commit where the same job also
+#    succeeded (retry without code change)
+FLAKY_SQL = """
+WITH considered AS (
+    SELECT job_name, head_sha, conclusion
+    FROM silver_tests
+    WHERE conclusion IN ('success', 'failure')
+),
+per_job AS (
+    SELECT
+        job_name,
+        COUNT(*) AS executions_considered,
+        SUM(CASE WHEN conclusion = 'success' THEN 1 ELSE 0 END) AS successes,
+        SUM(CASE WHEN conclusion = 'failure' THEN 1 ELSE 0 END) AS failures,
+        COUNT(DISTINCT head_sha) AS distinct_commits
+    FROM considered
+    GROUP BY job_name
+),
+commit_flags AS (
+    SELECT
+        job_name,
+        head_sha,
+        MAX(CASE WHEN conclusion = 'success' THEN 1 ELSE 0 END) AS has_success,
+        MAX(CASE WHEN conclusion = 'failure' THEN 1 ELSE 0 END) AS has_failure
+    FROM considered
+    GROUP BY job_name, head_sha
+),
+mixed AS (
+    SELECT job_name, COUNT(*) AS mixed_commits
+    FROM commit_flags
+    WHERE has_success = 1 AND has_failure = 1
+    GROUP BY job_name
+),
+flaky_fail AS (
+    SELECT c.job_name, COUNT(*) AS flaky_failures
+    FROM considered c
+    JOIN commit_flags f
+      ON c.job_name = f.job_name AND c.head_sha = f.head_sha
+    WHERE c.conclusion = 'failure'
+      AND f.has_success = 1 AND f.has_failure = 1
+    GROUP BY c.job_name
+),
+conclusion_counts AS (
+    SELECT
+        job_name,
+        COUNT(*) AS total_executions,
+        SUM(CASE WHEN conclusion = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+        SUM(CASE WHEN conclusion = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+        MIN(coalesce(started_at, completed_at)) AS first_seen_at,
+        MAX(coalesce(completed_at, started_at)) AS last_seen_at
+    FROM silver_tests
+    GROUP BY job_name
+)
+SELECT
+    cc.job_name,
+    cc.total_executions,
+    COALESCE(p.executions_considered, 0) AS executions_considered,
+    COALESCE(p.successes, 0) AS successes,
+    COALESCE(p.failures, 0) AS failures,
+    cc.skipped,
+    cc.cancelled,
+    COALESCE(p.distinct_commits, 0) AS distinct_commits,
+    COALESCE(m.mixed_commits, 0) AS mixed_commits,
+    COALESCE(ff.flaky_failures, 0) AS flaky_failures,
+    ROUND(COALESCE(p.failures, 0) / NULLIF(COALESCE(p.executions_considered, 0), 0), 4) AS failure_rate,
+    ROUND(COALESCE(ff.flaky_failures, 0) / NULLIF(COALESCE(p.executions_considered, 0), 0), 4) AS flaky_score,
+    CASE
+        WHEN COALESCE(p.executions_considered, 0) >= {min_exec}
+         AND COALESCE(ff.flaky_failures, 0) / NULLIF(COALESCE(p.executions_considered, 0), 0) > {threshold}
+        THEN true ELSE false
+    END AS is_flaky,
+    cc.first_seen_at,
+    cc.last_seen_at
+FROM conclusion_counts cc
+LEFT JOIN per_job p ON cc.job_name = p.job_name
+LEFT JOIN mixed m ON cc.job_name = m.job_name
+LEFT JOIN flaky_fail ff ON cc.job_name = ff.job_name
+""".format(min_exec=FLAKY_MIN_EXECUTIONS, threshold=FLAKY_SCORE_THRESHOLD)
+
+
+def main() -> None:
+    print("=" * 60)
+    print("GOLD ANALYTICS: build stability, duration and flaky jobs")
+    print("=" * 60)
+
+    spark = get_spark("gold-metrics")
+    spark.sparkContext.setLogLevel("WARN")
+
+    try:
+        builds = load_silver(spark, "silver_builds")
+        tests = load_silver(spark, "silver_tests")
+        builds.createOrReplaceTempView("silver_builds")
+        tests.createOrReplaceTempView("silver_tests")
+        builds.cache()
+        tests.cache()
+
+        print(f"[INFO] silver_builds rows={builds.count()}, silver_tests rows={tests.count()}")
+
+        success_daily = spark.sql(SUCCESS_DAILY_SQL)
+        workflow_summary = spark.sql(WORKFLOW_SUMMARY_SQL)
+        duration_daily = spark.sql(DURATION_DAILY_SQL)
+        flaky = spark.sql(FLAKY_SQL).withColumn(
+            "is_test_job",
+            F.col("job_name").rlike(TEST_JOB_POSITIVE_REGEX)
+            & ~F.col("job_name").rlike(TEST_JOB_NEGATIVE_REGEX),
+        )
+
+        write_gold(spark, success_daily, "gold_build_success_daily", "run_date,workflow")
+        write_gold(
+            spark,
+            workflow_summary,
+            "gold_build_workflow_summary",
+            "workflow",
+        )
+        write_gold(spark, duration_daily, "gold_build_duration_daily", "run_date,workflow")
+        write_gold(spark, flaky, "gold_flaky_jobs", "job_name")
+
+        print("\n[INFO] Global build success rate per workflow:")
+        for row in (
+            workflow_summary.select(
+                "workflow",
+                "successes",
+                "failures",
+                "success_rate",
+                "median_duration_s",
+                "p90_duration_s",
+                "duration_outlier_count",
+            )
+            .orderBy(F.desc("total_runs") if "total_runs" in workflow_summary.columns else F.desc("successes"))
+            .collect()
+        ):
+            print(
+                f"  {row['workflow']!r}: success={row['successes']}, failure={row['failures']}, "
+                f"success_rate={row['success_rate']}, median={row['median_duration_s']}s, "
+                f"p90={row['p90_duration_s']}s, outliers={row['duration_outlier_count']}"
+            )
+
+        print(
+            f"\n[INFO] Flaky jobs (executions >= {FLAKY_MIN_EXECUTIONS} and "
+            f"score > {FLAKY_SCORE_THRESHOLD}):"
+        )
+        flagged = flaky.filter(F.col("is_flaky"))
+        print(f"  flagged flaky jobs: {flagged.count()} (test-like: {flagged.filter('is_test_job').count()})")
+        for row in flagged.orderBy(F.desc("flaky_score")).collect():
+            kind = "test" if row["is_test_job"] else "non-test"
+            print(
+                f"  [{kind}] {row['job_name']!r}: "
+                f"executions={row['executions_considered']}, failures={row['failures']}, "
+                f"flaky_failures={row['flaky_failures']}, mixed_commits={row['mixed_commits']}, "
+                f"flaky_score={row['flaky_score']}"
+            )
+
+        print("\n[INFO] Top test-like jobs by flaky score (below threshold included):")
+        top_test = (
+            flaky.filter(F.col("is_test_job"))
+            .orderBy(F.desc("flaky_score"), F.desc("mixed_commits"))
+            .limit(10)
+        )
+        for row in top_test.collect():
+            print(
+                f"  {row['job_name']!r}: executions={row['executions_considered']}, "
+                f"failures={row['failures']}, flaky_failures={row['flaky_failures']}, "
+                f"mixed_commits={row['mixed_commits']}, flaky_score={row['flaky_score']}, "
+                f"is_flaky={row['is_flaky']}"
+            )
+
+        builds.unpersist()
+        tests.unpersist()
+
+    except Exception as exc:
+        print(f"[ERROR] gold_metrics job failed: {exc}")
+        spark.stop()
+        sys.exit(1)
+
+    spark.stop()
+    print("GOLD_METRICS COMPLETED SUCCESSFULLY")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
