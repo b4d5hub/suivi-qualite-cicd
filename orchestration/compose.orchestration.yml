@@ -22,9 +22,47 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+  
+  gold-exporter:
+    image: cicd-analytics-spark:local      # Kamal's image (Spark 3.5.1 + Hudi deps)
+    container_name: cicd-gold-exporter
+    profiles: ["tools"]                    # one-shot job, not started by "up"
+    user: root
+    mem_limit: 2g
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      LAKEHOUSE_BUCKET: ${LAKEHOUSE_BUCKET:-cicd-lakehouse}
+      PG_JDBC_URL: jdbc:postgresql://postgres:5432/cicd_gold
+      PG_USER: gold_writer
+      GOLD_DB_PASSWORD: ${GOLD_DB_PASSWORD:?Set GOLD_DB_PASSWORD in .env}
+      PYTHONPATH: /opt/analytics/src:/opt/lakehouse/src
+    volumes:
+      - ./jobs:/opt/orchestration/jobs:ro
+      - ../analytics/src:/opt/analytics/src:ro
+      - ../lakehouse/src:/opt/lakehouse/src:ro
+      - ivy_cache:/tmp/ivy                 # reuse the JARs already downloaded
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --conf
+      - spark.jars.ivy=/tmp/ivy
+      - --packages
+      - org.apache.hudi:hudi-spark3.5-bundle_2.12:0.15.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262,org.postgresql:postgresql:42.7.4
+      - /opt/orchestration/jobs/export_gold_to_postgres.py
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   postgres_data:
+  ivy_cache:
+    external: true
+    name: lakehouse_lakehouse_ivy_cache
 
 networks:
   default:
