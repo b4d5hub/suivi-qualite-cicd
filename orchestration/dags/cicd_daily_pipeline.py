@@ -1,7 +1,10 @@
 """EF-10 — Daily DAG: Kafka -> Bronze -> Silver -> Gold -> PostgreSQL (for Grafana)."""
 
+import os
+
 import pendulum
 from airflow import DAG
+from airflow.decorators import task
 
 from cicd_common import DEFAULT_ARGS, analytics_step, export_postgres_task, lakehouse_step
 
@@ -32,9 +35,38 @@ with DAG(
     # 4. Silver -> Gold indicators (success rate, durations, flaky jobs, DORA)
     gold_metrics = analytics_step("gold_metrics")
     gold_dora = analytics_step("gold_dora")
-    verify_gold = analytics_step("verify_gold")
 
-    # 5. Gold -> PostgreSQL, read by Grafana
+    # 5. First run on a fresh platform: the ML tables do not exist yet (they are
+    #    normally written by the weekly DAG), so train the model once here.
+    @task.branch(task_id="check_ml_model")
+    def check_ml_model():
+        """Return the next task: 'verify_gold' if the ML Gold table exists, else 'ml_bootstrap'."""
+        import boto3  # shipped with the Airflow image (Amazon provider)
+
+        s3 = boto3.client(
+            "s3",
+            endpoint_url="http://minio:9000",
+            region_name="us-east-1",       # any value works with MinIO
+            aws_access_key_id=os.getenv("MINIO_ROOT_USER", "minioadmin"),
+            aws_secret_access_key=os.getenv("MINIO_ROOT_PASSWORD", "minioadmin"),
+        )
+        found = s3.list_objects_v2(
+            Bucket="cicd-lakehouse",
+            Prefix="gold/gold_ml_failure_metrics/.hoodie/",
+            MaxKeys=1,
+        ).get("KeyCount", 0)
+        return "verify_gold" if found else "ml_bootstrap"
+
+    branch = check_ml_model()
+    ml_bootstrap = analytics_step("ml_failure", task_id="ml_bootstrap")
+
+    # 6. Checks on all Gold tables; runs after the branch whichever path was taken
+    verify_gold = analytics_step("verify_gold", trigger_rule="none_failed_min_one_success")
+
+    # 7. Gold -> PostgreSQL, read by Grafana
     export_postgres = export_postgres_task()
 
-    bronze >> silver >> verify_silver >> gold_metrics >> gold_dora >> verify_gold >> export_postgres
+    bronze >> silver >> verify_silver >> gold_metrics >> gold_dora >> branch
+    branch >> ml_bootstrap >> verify_gold
+    branch >> verify_gold
+    verify_gold >> export_postgres

@@ -10,15 +10,14 @@ import os
 from datetime import timedelta
 
 from airflow.providers.docker.operators.docker import DockerOperator
-from docker.types import Mount
 
 # --- Settings (set in the Airflow services of compose.orchestration.yml) ----
 PIPELINE_IMAGE = os.getenv("PIPELINE_IMAGE", "cicd-pipeline-spark:local")
 DOCKER_URL = os.getenv("DOCKER_URL", "tcp://docker-proxy:2375")
 PIPELINE_NETWORK = os.getenv("PIPELINE_NETWORK", "ingestion_default")
-IVY_VOLUME = os.getenv("IVY_VOLUME", "lakehouse_lakehouse_ivy_cache")
 
-# Same Maven packages as lakehouse/submit.sh + the PostgreSQL JDBC driver
+# Same Maven packages as lakehouse/submit.sh + the PostgreSQL JDBC driver.
+# All JARs are already inside the pipeline image (/tmp/ivy), downloaded at build time.
 EXPORT_PACKAGES = ",".join([
     "org.apache.hudi:hudi-spark3.5-bundle_2.12:0.15.0",
     "org.apache.hadoop:hadoop-aws:3.3.4",
@@ -33,7 +32,7 @@ DEFAULT_ARGS = {
 }
 
 
-def spark_task(task_id, command, working_dir="/opt/lakehouse"):
+def spark_task(task_id, command, working_dir="/opt/lakehouse", **kwargs):
     """Return a DockerOperator that runs one pipeline step in a fresh Spark container."""
     return DockerOperator(
         api_version="auto",                # negotiate the API version with Docker
@@ -45,7 +44,6 @@ def spark_task(task_id, command, working_dir="/opt/lakehouse"):
         network_mode=PIPELINE_NETWORK,     # reach kafka, minio, postgres by name
         user="root",
         mem_limit="2g",
-        mounts=[Mount(source=IVY_VOLUME, target="/tmp/ivy", type="volume")],
         mount_tmp_dir=False,               # no host temp folder (breaks on Windows)
         auto_remove="success",             # keep the container only if it failed
         environment={
@@ -61,6 +59,7 @@ def spark_task(task_id, command, working_dir="/opt/lakehouse"):
             "MINIO_ROOT_PASSWORD": os.getenv("MINIO_ROOT_PASSWORD", "minioadmin"),
             "GOLD_DB_PASSWORD": os.getenv("GOLD_DB_PASSWORD", ""),
         },
+        **kwargs,                          # e.g. trigger_rule
     )
 
 
@@ -71,9 +70,10 @@ def lakehouse_step(step):
     return spark_task(step, ["bash", "-c", f"/opt/lakehouse/run_all.sh --only {step}"], "/opt/lakehouse")
 
 
-def analytics_step(step):
+def analytics_step(step, task_id=None, **kwargs):
     """Gold / DORA / ML step from Kamal's analytics/run_all.sh."""
-    return spark_task(step, ["bash", "-c", f"/opt/analytics/run_all.sh --only {step}"], "/opt/analytics")
+    return spark_task(task_id or step, ["bash", "-c", f"/opt/analytics/run_all.sh --only {step}"],
+                      "/opt/analytics", **kwargs)
 
 
 def export_postgres_task():
