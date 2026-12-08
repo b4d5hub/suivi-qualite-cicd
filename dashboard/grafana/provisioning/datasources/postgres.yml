@@ -1,0 +1,18 @@
+# Loaded automatically at Grafana start-up: the connection to the Gold tables in PostgreSQL.
+apiVersion: 1
+
+datasources:
+  - name: CICD Gold (PostgreSQL)
+    uid: cicd-gold-pg                  # fixed id, used by every panel of the dashboard
+    type: grafana-postgresql-datasource
+    url: postgres:5432                 # container name on the Docker network
+    user: grafana_reader               # read-only user created in Phase 1
+    secureJsonData:
+      password: ${GRAFANA_DB_PASSWORD} # read from the container environment, never written in Git
+    jsonData:
+      database: cicd_gold
+      sslmode: disable                 # local Docker network only
+      postgresVersion: 1600
+      timescaledb: false
+    isDefault: true
+    editable: false

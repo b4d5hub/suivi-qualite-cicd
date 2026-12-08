@@ -1,0 +1,186 @@
+# Common settings shared by the 3 Airflow services (YAML anchor, reused below with <<: *airflow-common)
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.10.5            # official image, Docker provider already included
+  user: "50000:0"                          # the 'airflow' user of the image
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?Set AIRFLOW_SECRET_KEY in .env}
+    AIRFLOW__WEBSERVER__WORKERS: "2"       # fewer gunicorn workers = less RAM
+    # Read by dags/cicd_common.py
+    PIPELINE_IMAGE: cicd-pipeline-spark:local
+    DOCKER_URL: tcp://docker-proxy:2375
+    PIPELINE_NETWORK: ${KAFKA_NETWORK:-ingestion_default}
+    IVY_VOLUME: lakehouse_lakehouse_ivy_cache
+    MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+    MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    GOLD_DB_PASSWORD: ${GOLD_DB_PASSWORD:?Set GOLD_DB_PASSWORD in .env}
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - airflow_logs:/opt/airflow/logs
+  depends_on: &airflow-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: cicd-postgres
+    hostname: postgres            # other containers reach it at postgres:5432
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      # Read by 01-init.sql through \getenv
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}
+      GOLD_DB_PASSWORD: ${GOLD_DB_PASSWORD:?Set GOLD_DB_PASSWORD in .env}
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?Set GRAFANA_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../dashboard/postgres/init:/docker-entrypoint-initdb.d:ro
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  gold-exporter:
+    image: cicd-analytics-spark:local      # Kamal's image (Spark 3.5.1 + Hudi deps)
+    container_name: cicd-gold-exporter
+    profiles: ["tools"]                    # one-shot job, not started by "up"
+    user: root
+    mem_limit: 2g
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      LAKEHOUSE_BUCKET: ${LAKEHOUSE_BUCKET:-cicd-lakehouse}
+      PG_JDBC_URL: jdbc:postgresql://postgres:5432/cicd_gold
+      PG_USER: gold_writer
+      GOLD_DB_PASSWORD: ${GOLD_DB_PASSWORD:?Set GOLD_DB_PASSWORD in .env}
+      PYTHONPATH: /opt/analytics/src:/opt/lakehouse/src
+    volumes:
+      - ./jobs:/opt/orchestration/jobs:ro
+      - ../analytics/src:/opt/analytics/src:ro
+      - ../lakehouse/src:/opt/lakehouse/src:ro
+      - ivy_cache:/tmp/ivy                 # reuse the JARs already downloaded
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --conf
+      - spark.jars.ivy=/tmp/ivy
+      - --packages
+      - org.apache.hudi:hudi-spark3.5-bundle_2.12:0.15.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262,org.postgresql:postgresql:42.7.4
+      - /opt/orchestration/jobs/export_gold_to_postgres.py
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Image used by every Airflow task: Spark + the code of lakehouse, analytics and export.
+  # Build only: docker compose ... --profile build build pipeline-image
+  pipeline-image:
+    build:
+      context: ..                          # repository root, to copy all modules
+      dockerfile: orchestration/pipeline.Dockerfile
+    image: cicd-pipeline-spark:local
+    profiles: ["build"]
+
+  # Gives Airflow a LIMITED access to Docker (containers + images only), instead of the full socket
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: cicd-docker-proxy
+    environment:
+      CONTAINERS: 1      # create / start / wait / logs / remove containers
+      IMAGES: 1          # check that the pipeline image exists
+      POST: 1            # allow write calls (create, start, delete)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    mem_limit: 64m
+    restart: unless-stopped
+
+  airflow-init:                            # one-shot: create Airflow tables + admin user
+    <<: *airflow-common
+    container_name: cicd-airflow-init
+    command: version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: cicd-airflow-webserver
+    command: webserver
+    ports:
+      - "127.0.0.1:8081:8080"              # Airflow UI -> http://localhost:8081
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: cicd-airflow-scheduler
+    command: scheduler
+    mem_limit: 1g
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      docker-proxy:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: cicd-grafana
+    ports:
+      - "127.0.0.1:3000:3000"              # Grafana UI -> http://localhost:3000
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/cicd_quality.json
+      # Used by provisioning/datasources/postgres.yml
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?Set GRAFANA_DB_PASSWORD in .env}
+    volumes:
+      - ../dashboard/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../dashboard/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana      # users, preferences, alert state
+    mem_limit: 512m
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  airflow_logs:
+  grafana_data:
+  ivy_cache:
+    external: true
+    name: lakehouse_lakehouse_ivy_cache
+
+networks:
+  default:
+    name: ${KAFKA_NETWORK:-ingestion_default}
+    external: true

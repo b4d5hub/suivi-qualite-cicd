@@ -1,0 +1,60 @@
+# EF-12 — Alert when the success rate of "CI - Node.js" on main drops below 80 % over 24 h.
+# Loaded automatically at Grafana start-up (alerting as code).
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: ci-stability
+    folder: Alertes qualite CICD
+    interval: 1m                     # Grafana evaluates the rule every minute
+    rules:
+      - uid: ci-node-main-success-24h
+        title: "CI - Node.js (main) : taux de réussite < 80 % sur 24 h"
+        condition: C
+        data:
+          # A — the value: success rate of CI - Node.js on main over the last 24 h of data
+          - refId: A
+            relativeTimeRange:
+              from: 86400
+              to: 0
+            datasourceUid: cicd-gold-pg
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: |
+                WITH node_main AS (
+                    SELECT started_at, conclusion
+                    FROM ci_runs
+                    WHERE workflow = 'CI - Node.js'
+                      AND branch = 'main'
+                      AND conclusion IN ('success', 'failure')
+                )
+                SELECT AVG(CASE WHEN conclusion = 'success' THEN 1.0 ELSE 0.0 END) AS success_rate_24h
+                FROM node_main
+                WHERE started_at > (SELECT MAX(started_at) FROM node_main) - INTERVAL '24 hours'
+          # C — the condition: fire when A < 0.80
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [0.8]
+        noDataState: OK              # no run at all -> nothing to alert about
+        execErrState: Error          # query broken -> visible as an error
+        for: 0s                      # Gold is refreshed once a day, no need to wait
+        annotations:
+          summary: "Le taux de réussite de CI - Node.js sur main est passé sous 80 %"
+          description: "Taux sur les 24 dernières heures : {{ humanizePercentage $values.A.Value }}. Seuil : 80 %."
+        labels:
+          severity: warning
+          team: cicd
+        isPaused: false

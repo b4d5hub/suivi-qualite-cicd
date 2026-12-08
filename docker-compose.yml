@@ -1,0 +1,124 @@
+# =============================================================================
+#  CI/CD Quality platform (IL-10) — the WHOLE platform in one command:
+#
+#      docker compose up -d
+#
+#  Each service is defined ONCE, in its module's compose file, and reused here
+#  with `extends`. This file only adds what is needed to run them together:
+#  start order, shared network, shared volumes and the pipeline image build.
+# =============================================================================
+name: cicd-quality
+
+services:
+  # ---------------------------------------------------------------- Ingestion (Badr)
+  kafka-volume-init:            # one-shot: give the Kafka data volume to uid 1000 (Kafka's user)
+    image: alpine:3.20
+    command: ["sh", "-c", "chown -R 1000:1000 /tmp/kraft-combined-logs"]
+    volumes:
+      - kafka_data:/tmp/kraft-combined-logs
+    restart: "no"
+
+  kafka:
+    extends:
+      file: ingestion/compose.kafka.yml
+      service: kafka
+    depends_on:
+      kafka-volume-init:
+        condition: service_completed_successfully
+
+  kafka-ui:
+    extends:
+      file: ingestion/compose.kafka.yml
+      service: kafka-ui
+    depends_on:
+      - kafka
+
+  # ---------------------------------------------------------------- Data lake (Mohamed)
+  minio:
+    extends:
+      file: lakehouse/compose.lakehouse.yml
+      service: minio
+
+  # ---------------------------------------------------------------- Orchestration + dashboard (Youssef)
+  postgres:
+    extends:
+      file: orchestration/compose.orchestration.yml
+      service: postgres
+
+  pipeline-image:               # builds the Spark image used by every Airflow task, then exits
+    build:
+      context: .
+      dockerfile: orchestration/pipeline.Dockerfile
+    image: cicd-pipeline-spark:local
+    command: ["true"]
+    restart: "no"
+
+  docker-proxy:
+    extends:
+      file: orchestration/compose.orchestration.yml
+      service: docker-proxy
+
+  airflow-init:
+    extends:
+      file: orchestration/compose.orchestration.yml
+      service: airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-webserver:
+    extends:
+      file: orchestration/compose.orchestration.yml
+      service: airflow-webserver
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    extends:
+      file: orchestration/compose.orchestration.yml
+      service: airflow-scheduler
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      docker-proxy:
+        condition: service_started
+      pipeline-image:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_started
+      minio:
+        condition: service_healthy
+
+  grafana:
+    extends:
+      file: orchestration/compose.orchestration.yml
+      service: grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+# The SAME volume names as the module compose files, so data is kept whether the
+# platform is started from this file or from the module files.
+volumes:
+  kafka_data:
+    name: ingestion_kafka_data
+  lakehouse_minio_data:
+    name: lakehouse_lakehouse_minio_data
+  lakehouse_ivy_cache:
+    name: lakehouse_lakehouse_ivy_cache
+  postgres_data:
+    name: orchestration_postgres_data
+  airflow_logs:
+    name: orchestration_airflow_logs
+  grafana_data:
+    name: orchestration_grafana_data
+
+# One network for every container (Spark task containers started by Airflow join it too).
+networks:
+  default:
+    name: ingestion_default
