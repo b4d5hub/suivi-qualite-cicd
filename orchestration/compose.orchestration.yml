@@ -1,3 +1,30 @@
+# Common settings shared by the 3 Airflow services (YAML anchor, reused below with <<: *airflow-common)
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.10.5            # official image, Docker provider already included
+  user: "50000:0"                          # the 'airflow' user of the image
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?Set AIRFLOW_SECRET_KEY in .env}
+    AIRFLOW__WEBSERVER__WORKERS: "2"       # fewer gunicorn workers = less RAM
+    # Read by dags/cicd_common.py
+    PIPELINE_IMAGE: cicd-pipeline-spark:local
+    DOCKER_URL: tcp://docker-proxy:2375
+    PIPELINE_NETWORK: ${KAFKA_NETWORK:-ingestion_default}
+    IVY_VOLUME: lakehouse_lakehouse_ivy_cache
+    MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+    MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    GOLD_DB_PASSWORD: ${GOLD_DB_PASSWORD:?Set GOLD_DB_PASSWORD in .env}
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - airflow_logs:/opt/airflow/logs
+  depends_on: &airflow-depends-on
+    postgres:
+      condition: service_healthy
+
 services:
   postgres:
     image: postgres:16
@@ -22,7 +49,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-  
+
   gold-exporter:
     image: cicd-analytics-spark:local      # Kamal's image (Spark 3.5.1 + Hudi deps)
     container_name: cicd-gold-exporter
@@ -58,8 +85,74 @@ services:
       postgres:
         condition: service_healthy
 
+  # Image used by every Airflow task: Spark + the code of lakehouse, analytics and export.
+  # Build only: docker compose ... --profile build build pipeline-image
+  pipeline-image:
+    build:
+      context: ..                          # repository root, to copy all modules
+      dockerfile: orchestration/pipeline.Dockerfile
+    image: cicd-pipeline-spark:local
+    profiles: ["build"]
+
+  # Gives Airflow a LIMITED access to Docker (containers + images only), instead of the full socket
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: cicd-docker-proxy
+    environment:
+      CONTAINERS: 1      # create / start / wait / logs / remove containers
+      IMAGES: 1          # check that the pipeline image exists
+      POST: 1            # allow write calls (create, start, delete)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    mem_limit: 64m
+    restart: unless-stopped
+
+  airflow-init:                            # one-shot: create Airflow tables + admin user
+    <<: *airflow-common
+    container_name: cicd-airflow-init
+    command: version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: cicd-airflow-webserver
+    command: webserver
+    ports:
+      - "127.0.0.1:8081:8080"              # Airflow UI -> http://localhost:8081
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: cicd-airflow-scheduler
+    command: scheduler
+    mem_limit: 1g
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      docker-proxy:
+        condition: service_started
+
 volumes:
   postgres_data:
+  airflow_logs:
   ivy_cache:
     external: true
     name: lakehouse_lakehouse_ivy_cache

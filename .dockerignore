@@ -1,0 +1,8 @@
+# Files never sent to "docker build" (smaller, faster, no secrets in images)
+.git
+.venv
+.env
+**/.env
+**/__pycache__
+ingestion/state
+context
