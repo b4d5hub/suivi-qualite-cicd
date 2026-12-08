@@ -46,6 +46,114 @@
   "panels": [
     {
       "type": "row",
+      "id": 100,
+      "title": "0. Alerte EF-12 — CI - Node.js sur main",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "id": 101,
+      "title": "CI - Node.js (main) — taux de réussite sur 24 h",
+      "description": "Fenêtre = les 24 h qui précèdent le dernier run reçu. L'alerte se déclenche sous 80 %.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "cicd-gold-pg"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "cicd-gold-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH node_main AS (\n    SELECT started_at, conclusion\n    FROM ci_runs\n    WHERE workflow = 'CI - Node.js'\n      AND branch = 'main'\n      AND conclusion IN ('success', 'failure')\n)\nSELECT AVG(CASE WHEN conclusion = 'success' THEN 1.0 ELSE 0.0 END) AS success_rate_24h\nFROM node_main\nWHERE started_at > (SELECT MAX(started_at) FROM node_main) - INTERVAL '24 hours'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "noValue": "Aucun run",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0.8
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "type": "alertlist",
+      "id": 102,
+      "title": "État de l'alerte",
+      "gridPos": {
+        "h": 5,
+        "w": 16,
+        "x": 8,
+        "y": 1
+      },
+      "options": {
+        "viewMode": "list",
+        "groupMode": "default",
+        "maxItems": 10,
+        "sortOrder": 1,
+        "dashboardAlerts": false,
+        "alertName": "CI - Node.js",
+        "alertInstanceLabelFilter": "",
+        "folder": null,
+        "stateFilter": {
+          "firing": true,
+          "pending": true,
+          "noData": true,
+          "normal": true,
+          "error": true
+        },
+        "groupBy": []
+      }
+    },
+    {
+      "type": "row",
       "id": 1,
       "title": "1. Stabilité des builds (EF-06)",
       "collapsed": false,
@@ -53,7 +161,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 0
+        "y": 6
       },
       "panels": []
     },
@@ -70,7 +178,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 1
+        "y": 7
       },
       "targets": [
         {
@@ -139,7 +247,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 1
+        "y": 7
       },
       "targets": [
         {
@@ -198,7 +306,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 1
+        "y": 7
       },
       "targets": [
         {
@@ -257,7 +365,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 1
+        "y": 7
       },
       "targets": [
         {
@@ -316,7 +424,7 @@
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 1
+        "y": 7
       },
       "targets": [
         {
@@ -376,7 +484,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 1
+        "y": 7
       },
       "targets": [
         {
@@ -445,7 +553,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 5
+        "y": 11
       },
       "targets": [
         {
@@ -535,7 +643,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 5
+        "y": 11
       },
       "targets": [
         {
@@ -607,7 +715,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 13
+        "y": 19
       },
       "targets": [
         {
@@ -680,7 +788,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 13
+        "y": 19
       },
       "targets": [
         {
@@ -793,7 +901,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 21
+        "y": 27
       },
       "panels": []
     },
@@ -810,7 +918,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 22
+        "y": 28
       },
       "targets": [
         {
@@ -873,7 +981,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 26
+        "y": 32
       },
       "targets": [
         {
@@ -936,7 +1044,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 30
+        "y": 36
       },
       "targets": [
         {
@@ -995,7 +1103,7 @@
         "h": 12,
         "w": 18,
         "x": 6,
-        "y": 22
+        "y": 28
       },
       "targets": [
         {
@@ -1066,7 +1174,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 34
+        "y": 40
       },
       "targets": [
         {
@@ -1151,7 +1259,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 48
       },
       "panels": []
     },
@@ -1168,7 +1276,7 @@
         "h": 4,
         "w": 5,
         "x": 0,
-        "y": 43
+        "y": 49
       },
       "targets": [
         {
@@ -1229,7 +1337,7 @@
         "h": 4,
         "w": 5,
         "x": 5,
-        "y": 43
+        "y": 49
       },
       "targets": [
         {
@@ -1289,7 +1397,7 @@
         "h": 4,
         "w": 5,
         "x": 10,
-        "y": 43
+        "y": 49
       },
       "targets": [
         {
@@ -1350,7 +1458,7 @@
         "h": 4,
         "w": 5,
         "x": 15,
-        "y": 43
+        "y": 49
       },
       "targets": [
         {
@@ -1411,7 +1519,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 43
+        "y": 49
       },
       "targets": [
         {
@@ -1472,7 +1580,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 53
       },
       "targets": [
         {
@@ -1544,7 +1652,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 53
       },
       "targets": [
         {
@@ -1611,7 +1719,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 55
+        "y": 61
       },
       "targets": [
         {
@@ -1684,7 +1792,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 55
+        "y": 61
       },
       "targets": [
         {
@@ -1737,7 +1845,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 63
+        "y": 69
       },
       "panels": []
     },
@@ -1754,7 +1862,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 64
+        "y": 70
       },
       "targets": [
         {
@@ -1818,7 +1926,7 @@
         "h": 4,
         "w": 18,
         "x": 6,
-        "y": 64
+        "y": 70
       },
       "targets": [
         {
@@ -1862,7 +1970,7 @@
         "h": 5,
         "w": 12,
         "x": 0,
-        "y": 68
+        "y": 74
       },
       "targets": [
         {
@@ -1906,7 +2014,7 @@
         "h": 10,
         "w": 12,
         "x": 12,
-        "y": 68
+        "y": 74
       },
       "targets": [
         {
@@ -1980,7 +2088,7 @@
         "h": 10,
         "w": 12,
         "x": 0,
-        "y": 73
+        "y": 79
       },
       "targets": [
         {
