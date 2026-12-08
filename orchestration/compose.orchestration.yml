@@ -150,9 +150,32 @@ services:
       docker-proxy:
         condition: service_started
 
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: cicd-grafana
+    ports:
+      - "127.0.0.1:3000:3000"              # Grafana UI -> http://localhost:3000
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/cicd_quality.json
+      # Used by provisioning/datasources/postgres.yml
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?Set GRAFANA_DB_PASSWORD in .env}
+    volumes:
+      - ../dashboard/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../dashboard/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana      # users, preferences, alert state
+    mem_limit: 512m
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   airflow_logs:
+  grafana_data:
   ivy_cache:
     external: true
     name: lakehouse_lakehouse_ivy_cache

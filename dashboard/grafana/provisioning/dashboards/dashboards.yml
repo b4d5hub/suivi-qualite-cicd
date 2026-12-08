@@ -1,0 +1,11 @@
+# Tells Grafana to load every dashboard JSON file found in /etc/grafana/dashboards.
+apiVersion: 1
+
+providers:
+  - name: cicd-dashboards
+    folder: CI/CD Quality
+    type: file
+    disableDeletion: true      # cannot be deleted from the UI
+    allowUiUpdates: true       # can be edited in the UI (then export the JSON back to Git)
+    options:
+      path: /etc/grafana/dashboards
